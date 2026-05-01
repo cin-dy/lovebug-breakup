@@ -8,7 +8,7 @@ type Flick = {
   speed: number;
 };
 
-type GameState = "start" | "playing" | "ended";
+type GameState = "start" | "tutorial" | "playing" | "ended";
 
 type LovebugCouple = {
   container: Phaser.GameObjects.Container;
@@ -30,8 +30,8 @@ type LovebugCouple = {
 class HandTracker {
   private video = document.createElement("video");
   private landmarker?: HandLandmarker;
-  private lastTip?: { x: number; y: number; time: number };
-  private lastFlickAt = 0;
+  private lastTips = new Map<number, { x: number; y: number; time: number }>();
+  private lastFlickAt = new Map<number, number>();
   private started = false;
 
   async start(onStatus: (message: string) => void) {
@@ -63,50 +63,68 @@ class HandTracker {
         delegate: "GPU",
       },
       runningMode: "VIDEO",
-      numHands: 1,
+      numHands: 2,
     });
     this.started = true;
-    onStatus("검지를 빠르게 튕겨 러브버그를 갈라놓기");
+    onStatus("양손 검지를 빠르게 튕겨 러브버그를 갈라놓기");
   }
 
-  detect(width: number, height: number): { tip?: Phaser.Math.Vector2; flick?: Flick } {
+  detect(width: number, height: number): { tips: Phaser.Math.Vector2[]; flicks: Flick[] } {
     if (!this.landmarker || this.video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) {
-      return {};
+      return { tips: [], flicks: [] };
     }
 
     const result = this.landmarker.detectForVideo(this.video, performance.now());
-    const indexTip = result.landmarks[0]?.[8];
-    if (!indexTip) {
-      this.lastTip = undefined;
-      return {};
+    if (result.landmarks.length === 0) {
+      this.lastTips.clear();
+      return { tips: [], flicks: [] };
     }
 
     const now = performance.now();
-    const tip = new Phaser.Math.Vector2((1 - indexTip.x) * width, indexTip.y * height);
-    let flick: Flick | undefined;
+    const tips: Phaser.Math.Vector2[] = [];
+    const flicks: Flick[] = [];
+    const visibleHands = new Set<number>();
 
-    if (this.lastTip) {
-      const previous = new Phaser.Math.Vector2(this.lastTip.x, this.lastTip.y);
-      const delta = tip.clone().subtract(previous);
-      const elapsed = Math.max(16, now - this.lastTip.time);
-      const distance = delta.length();
-      const speed = (distance / elapsed) * 1000;
+    result.landmarks.forEach((landmarks, handIndex) => {
+      const indexTip = landmarks[8];
+      if (!indexTip) return;
 
-      if (distance > 34 && speed > 980 && now - this.lastFlickAt > 260) {
-        flick = { start: previous, end: tip.clone(), speed };
-        this.lastFlickAt = now;
+      visibleHands.add(handIndex);
+      const tip = new Phaser.Math.Vector2((1 - indexTip.x) * width, indexTip.y * height);
+      const lastTip = this.lastTips.get(handIndex);
+      const lastFlickAt = this.lastFlickAt.get(handIndex) ?? 0;
+      tips.push(tip);
+
+      if (lastTip) {
+        const previous = new Phaser.Math.Vector2(lastTip.x, lastTip.y);
+        const delta = tip.clone().subtract(previous);
+        const elapsed = Math.max(16, now - lastTip.time);
+        const distance = delta.length();
+        const speed = (distance / elapsed) * 1000;
+
+        if (distance > 34 && speed > 980 && now - lastFlickAt > 260) {
+          flicks.push({ start: previous, end: tip.clone(), speed });
+          this.lastFlickAt.set(handIndex, now);
+        }
       }
-    }
 
-    this.lastTip = { x: tip.x, y: tip.y, time: now };
-    return { tip, flick };
+      this.lastTips.set(handIndex, { x: tip.x, y: tip.y, time: now });
+    });
+
+    [...this.lastTips.keys()].forEach((handIndex) => {
+      if (!visibleHands.has(handIndex)) {
+        this.lastTips.delete(handIndex);
+      }
+    });
+
+    return { tips, flicks };
   }
 }
 
 class LovebugBreakupScene extends Phaser.Scene {
   private couples: LovebugCouple[] = [];
   private handTracker = new HandTracker();
-  private fingerCursor!: Phaser.GameObjects.Arc;
+  private fingerCursors: Phaser.GameObjects.Arc[] = [];
   private fingerTrail!: Phaser.GameObjects.Graphics;
   private state: GameState = "start";
   private score = 0;
@@ -117,6 +135,10 @@ class LovebugBreakupScene extends Phaser.Scene {
   private timerText!: Phaser.GameObjects.Text;
   private hintText!: Phaser.GameObjects.Text;
   private startOverlay!: Phaser.GameObjects.Container;
+  private tutorialOverlay!: Phaser.GameObjects.Container;
+  private tutorialTarget!: Phaser.GameObjects.Arc;
+  private tutorialSuccessText!: Phaser.GameObjects.Text;
+  private tutorialPassed = false;
   private resultOverlay!: Phaser.GameObjects.Container;
   private resultScoreText!: Phaser.GameObjects.Text;
   private audioContext?: AudioContext;
@@ -131,6 +153,7 @@ class LovebugBreakupScene extends Phaser.Scene {
     this.createSurface();
     this.createHud();
     this.createStartScreen();
+    this.createTutorialScreen();
     this.createResultScreen();
     this.bindMouseFallback();
     this.updateHud();
@@ -142,16 +165,30 @@ class LovebugBreakupScene extends Phaser.Scene {
     this.spawnDuringRound();
     const hand = this.handTracker.detect(this.scale.width, this.scale.height);
 
-    if (hand.tip) {
-      this.fingerCursor.setVisible(true).setPosition(hand.tip.x, hand.tip.y);
-      this.drawFingerTrail(hand.tip);
+    if (hand.tips.length > 0) {
+      this.drawFingerTrail(hand.tips);
+      this.fingerCursors.forEach((cursor, index) => {
+        const tip = hand.tips[index];
+        cursor.setVisible(Boolean(tip));
+        if (tip) {
+          cursor.setPosition(tip.x, tip.y);
+        }
+      });
     } else {
-      this.fingerCursor.setVisible(false);
+      this.fingerCursors.forEach((cursor) => cursor.setVisible(false));
       this.fingerTrail.clear();
     }
 
-    if (hand.flick && this.state === "playing") {
-      this.tryBreakup(hand.flick);
+    hand.flicks.forEach((flick) => {
+      if (this.state === "tutorial") {
+        this.tryTutorialFlick(flick);
+      }
+      if (this.state === "playing") {
+        this.tryBreakup(flick);
+      }
+    });
+    if (this.state === "tutorial") {
+      this.animateTutorialTarget();
     }
   }
 
@@ -306,8 +343,12 @@ class LovebugBreakupScene extends Phaser.Scene {
       .setOrigin(0.5);
 
     this.fingerTrail = this.add.graphics().setDepth(20);
-    this.fingerCursor = this.add.circle(0, 0, 13, 0xfff1b8, 0.95).setDepth(21);
-    this.fingerCursor.setStrokeStyle(3, 0x6f301d, 0.9).setVisible(false);
+    this.fingerCursors = [
+      this.add.circle(0, 0, 13, 0xfff1b8, 0.95).setDepth(21),
+      this.add.circle(0, 0, 13, 0xff7bc4, 0.95).setDepth(21),
+    ];
+    this.fingerCursors[0].setStrokeStyle(3, 0x6f301d, 0.9).setVisible(false);
+    this.fingerCursors[1].setStrokeStyle(3, 0x7a1749, 0.9).setVisible(false);
   }
 
   private createStartScreen() {
@@ -315,16 +356,18 @@ class LovebugBreakupScene extends Phaser.Scene {
     const dim = this.add.rectangle(width / 2, height / 2, width, height, 0x07170f, 0.68);
     const title = this.add
       .text(width / 2, height * 0.28, "LOVEBUG BREAKUP", {
-        fontSize: "34px",
+        fontSize: width < 420 ? "26px" : "34px",
         fontStyle: "900",
         color: "#fff8ec",
       })
       .setOrigin(0.5);
     const subtitle = this.add
-      .text(width / 2, height * 0.36, "30초 동안 커플을 최대한 많이 이별시키기", {
-        fontSize: "17px",
+      .text(width / 2, height * 0.36, "양손으로 30초 동안 커플을 최대한 많이 이별시키기", {
+        fontSize: width < 420 ? "15px" : "17px",
         fontStyle: "700",
         color: "#ffd0e7",
+        align: "center",
+        wordWrap: { width: width * 0.82 },
       })
       .setOrigin(0.5);
     const button = this.add
@@ -339,15 +382,73 @@ class LovebugBreakupScene extends Phaser.Scene {
       })
       .setOrigin(0.5);
     const note = this.add
-      .text(width / 2, height * 0.64, "검지 끝을 빠르게 휙 튕기면 하트가 깨져요", {
+      .text(width / 2, height * 0.64, "시작 전에 튕기기 감각을 한 번 연습해요", {
         fontSize: "15px",
+        color: "#fff8ec",
+        align: "center",
+        wordWrap: { width: width * 0.8 },
+      })
+      .setOrigin(0.5);
+
+    button.on("pointerup", () => this.startTutorial());
+    this.startOverlay = this.add.container(0, 0, [dim, title, subtitle, button, buttonText, note]);
+    this.startOverlay.setDepth(100);
+  }
+
+  private createTutorialScreen() {
+    const { width, height } = this.scale;
+    const dim = this.add.rectangle(width / 2, height / 2, width, height, 0x07170f, 0.5);
+    this.tutorialTarget = this.add.circle(width / 2, height * 0.48, 54, 0xff4fa2, 0.28);
+    this.tutorialTarget.setStrokeStyle(5, 0xffd0e7, 0.95);
+    const targetCore = this.add.circle(width / 2, height * 0.48, 16, 0xfff1b8, 0.95);
+    const title = this.add
+      .text(width / 2, height * 0.24, "TUTORIAL", {
+        fontSize: width < 420 ? "30px" : "34px",
+        fontStyle: "900",
+        color: "#fff8ec",
+      })
+      .setOrigin(0.5);
+    const body = this.add
+      .text(width / 2, height * 0.34, "양손 검지 중 아무 손이나\n타깃을 빠르게 휙 스쳐보세요", {
+        fontSize: width < 420 ? "16px" : "18px",
+        fontStyle: "800",
+        color: "#ffd0e7",
+        align: "center",
+        lineSpacing: 8,
+        wordWrap: { width: width * 0.84 },
+      })
+      .setOrigin(0.5);
+    this.tutorialSuccessText = this.add
+      .text(width / 2, height * 0.62, "마우스로도 드래그 테스트 가능", {
+        fontSize: "15px",
+        fontStyle: "700",
+        color: "#fff8ec",
+      })
+      .setOrigin(0.5);
+    const skipButton = this.add
+      .rectangle(width / 2, height * 0.76, 154, 44, 0x2a1b25, 0.92)
+      .setStrokeStyle(2, 0xff9aca, 0.9)
+      .setInteractive({ useHandCursor: true });
+    const skipText = this.add
+      .text(width / 2, height * 0.76, "SKIP", {
+        fontSize: "17px",
+        fontStyle: "900",
         color: "#fff8ec",
       })
       .setOrigin(0.5);
 
-    button.on("pointerup", () => this.startRound());
-    this.startOverlay = this.add.container(0, 0, [dim, title, subtitle, button, buttonText, note]);
-    this.startOverlay.setDepth(100);
+    skipButton.on("pointerup", () => this.startRound());
+    this.tutorialOverlay = this.add.container(0, 0, [
+      dim,
+      this.tutorialTarget,
+      targetCore,
+      title,
+      body,
+      this.tutorialSuccessText,
+      skipButton,
+      skipText,
+    ]);
+    this.tutorialOverlay.setDepth(100).setVisible(false);
   }
 
   private createResultScreen() {
@@ -399,11 +500,25 @@ class LovebugBreakupScene extends Phaser.Scene {
     this.nextSpawnAt = this.time.now + 900;
     this.state = "playing";
     this.startOverlay.setVisible(false);
+    this.tutorialOverlay.setVisible(false);
     this.resultOverlay.setVisible(false);
     this.spawnCouples();
     this.bootHandTracking();
-    this.pulseHint("검지를 빠르게 튕겨 러브버그를 갈라놓기");
+    this.pulseHint("양손 검지를 빠르게 튕겨 러브버그를 갈라놓기");
     this.updateHud();
+  }
+
+  private startTutorial() {
+    this.ensureAudioReady();
+    this.destroyCouples();
+    this.state = "tutorial";
+    this.tutorialPassed = false;
+    this.startOverlay.setVisible(false);
+    this.resultOverlay.setVisible(false);
+    this.tutorialOverlay.setVisible(true);
+    this.tutorialSuccessText.setText("마우스로도 드래그 테스트 가능");
+    this.bootHandTracking();
+    this.pulseHint("타깃을 빠르게 휙 스쳐보세요");
   }
 
   private destroyCouples() {
@@ -480,19 +595,24 @@ class LovebugBreakupScene extends Phaser.Scene {
 
   private bindMouseFallback() {
     this.input.on("pointerdown", (pointer: Phaser.Input.Pointer) => {
-      if (this.state !== "playing") return;
+      if (this.state !== "playing" && this.state !== "tutorial") return;
       this.mouseStart = { x: pointer.x, y: pointer.y, time: pointer.downTime };
     });
 
     this.input.on("pointerup", (pointer: Phaser.Input.Pointer) => {
-      if (this.state !== "playing") return;
+      if (this.state !== "playing" && this.state !== "tutorial") return;
       if (!this.mouseStart) return;
       const start = new Phaser.Math.Vector2(this.mouseStart.x, this.mouseStart.y);
       const end = new Phaser.Math.Vector2(pointer.x, pointer.y);
       const duration = Math.max(16, pointer.upTime - this.mouseStart.time);
       const speed = (end.distance(start) / duration) * 1000;
       this.mouseStart = undefined;
-      this.tryBreakup({ start, end, speed });
+      const flick = { start, end, speed };
+      if (this.state === "tutorial") {
+        this.tryTutorialFlick(flick);
+      } else {
+        this.tryBreakup(flick);
+      }
     });
   }
 
@@ -535,10 +655,38 @@ class LovebugBreakupScene extends Phaser.Scene {
     });
   }
 
-  private drawFingerTrail(tip: Phaser.Math.Vector2) {
+  private drawFingerTrail(tips: Phaser.Math.Vector2[]) {
     this.fingerTrail.clear();
-    this.fingerTrail.lineStyle(2, 0xfff1b8, 0.5);
-    this.fingerTrail.strokeCircle(tip.x, tip.y, 25);
+    tips.forEach((tip, index) => {
+      this.fingerTrail.lineStyle(2, index === 0 ? 0xfff1b8 : 0xff7bc4, 0.5);
+      this.fingerTrail.strokeCircle(tip.x, tip.y, 25);
+    });
+  }
+
+  private animateTutorialTarget() {
+    const pulse = 1 + Math.sin(this.time.now * 0.008) * 0.08;
+    this.tutorialTarget.setScale(pulse);
+  }
+
+  private tryTutorialFlick(flick: Flick) {
+    if (this.tutorialPassed) return;
+
+    const vector = flick.end.clone().subtract(flick.start);
+    if (vector.length() < 28 || flick.speed < 760) return;
+
+    const target = new Phaser.Math.Vector2(this.tutorialTarget.x, this.tutorialTarget.y);
+    const distanceToTarget = this.distanceToSegment(target, flick.start, flick.end);
+    if (distanceToTarget > 86) {
+      this.pulseHint("타깃 가까이를 스쳐보세요");
+      return;
+    }
+
+    this.tutorialPassed = true;
+    this.tutorialTarget.setFillStyle(0xfff1b8, 0.36);
+    this.tutorialSuccessText.setText("좋아요! 이제 본게임 시작");
+    this.createBrokenHeart(target.x, target.y);
+    this.playTiroRing(false);
+    this.time.delayedCall(850, () => this.startRound());
   }
 
   private tryBreakup(flick: Flick) {
